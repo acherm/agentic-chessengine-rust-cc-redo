@@ -23,7 +23,7 @@ echo ""
 # Level 5  ≈ 1650,  Level 8  ≈ 1900,  Level 10 ≈ 2000
 # Level 15 ≈ 2500,  Level 20 ≈ 3600
 
-for LEVEL in 0 1 3 5; do
+for LEVEL in 5 8 10 13; do
     OUT="$RESULTS_DIR/sf_level${LEVEL}.pgn"
     echo "▶ Stockfish Skill Level $LEVEL  ($GAMES games)..."
 

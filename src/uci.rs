@@ -71,6 +71,12 @@ pub fn run() {
                     }
                 });
 
+                // Check opening book first
+                if let Some(book_mv) = crate::book::book_move(&board) {
+                    println!("bestmove {}", book_mv.to_uci());
+                    continue;
+                }
+
                 let max_depth = params.depth.unwrap_or(64);
                 let board_clone = board.clone();
                 let gh_clone = game_hashes.clone();

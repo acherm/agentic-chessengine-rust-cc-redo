@@ -3,20 +3,22 @@ use crate::zobrist;
 
 #[derive(Clone, Debug)]
 pub struct Board {
-    pub squares: [Option<ColoredPiece>; 64],
-    pub side_to_move: Color,
-    pub castling: CastlingRights,
-    pub en_passant: Option<Square>,
-    pub halfmove_clock: u32,
+    pub squares:         [Option<ColoredPiece>; 64],
+    pub bb:              [[u64; 6]; 2],   // bb[color as usize][piece as usize]
+    pub occupied:        u64,
+    pub side_to_move:    Color,
+    pub castling:        CastlingRights,
+    pub en_passant:      Option<Square>,
+    pub halfmove_clock:  u32,
     pub fullmove_number: u32,
-    pub hash: u64,
+    pub hash:            u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CastlingRights {
-    pub white_kingside: bool,
+    pub white_kingside:  bool,
     pub white_queenside: bool,
-    pub black_kingside: bool,
+    pub black_kingside:  bool,
     pub black_queenside: bool,
 }
 
@@ -44,6 +46,8 @@ impl Board {
     pub fn empty() -> Self {
         Self {
             squares: [None; 64],
+            bb: [[0u64; 6]; 2],
+            occupied: 0,
             side_to_move: WHITE,
             castling: CastlingRights::none(),
             en_passant: None,
@@ -92,8 +96,20 @@ impl Board {
         if parts.len() >= 5 { board.halfmove_clock  = parts[4].parse().unwrap_or(0); }
         if parts.len() >= 6 { board.fullmove_number = parts[5].parse().unwrap_or(1); }
 
+        board.build_bitboards();
         board.hash = board.compute_hash();
         Some(board)
+    }
+
+    pub fn build_bitboards(&mut self) {
+        self.bb = [[0u64; 6]; 2];
+        self.occupied = 0;
+        for i in 0..64u8 {
+            if let Some(cp) = self.squares[i as usize] {
+                self.bb[cp.color as usize][cp.piece as usize] |= 1u64 << i;
+                self.occupied |= 1u64 << i;
+            }
+        }
     }
 
     fn compute_hash(&self) -> u64 {
@@ -152,12 +168,7 @@ impl Board {
     pub fn piece_at(&self, sq: Square) -> Option<ColoredPiece> { self.squares[sq as usize] }
 
     pub fn king_square(&self, color: Color) -> Square {
-        for i in 0..64u8 {
-            if let Some(cp) = self.squares[i as usize] {
-                if cp.piece == Piece::King && cp.color == color { return i; }
-            }
-        }
-        panic!("no king");
+        self.bb[color as usize][Piece::King as usize].trailing_zeros() as Square
     }
 
     pub fn apply_move(&mut self, mv: Move) {
@@ -166,13 +177,14 @@ impl Board {
         let old_ep = self.en_passant;
         let old_castling_idx = zobrist::castling_index(&self.castling);
 
-        // XOR out moving piece from source
+        // Hash: remove moving piece from source
         self.hash ^= z.pieces[moving.color as usize][moving.piece as usize][mv.from as usize];
-        // XOR out captured piece (if any)
-        if let Some(cap) = self.squares[mv.to as usize] {
+        // Hash: remove captured piece (if any); save for BB update
+        let captured = self.squares[mv.to as usize];
+        if let Some(cap) = captured {
             self.hash ^= z.pieces[cap.color as usize][cap.piece as usize][mv.to as usize];
         }
-        // XOR out old castling and EP
+        // Hash: remove old castling and EP
         self.hash ^= z.castling[old_castling_idx];
         if let Some(ep) = old_ep { self.hash ^= z.ep[file_of(ep) as usize]; }
 
@@ -180,16 +192,36 @@ impl Board {
         self.en_passant = None;
         if moving.piece == Piece::Pawn || mv.is_capture() { self.halfmove_clock = 0; }
 
+        // BB: remove moving piece from source (common to all move kinds)
+        let bit_from = 1u64 << mv.from;
+        self.bb[moving.color as usize][moving.piece as usize] &= !bit_from;
+        self.occupied &= !bit_from;
+
+        // BB: remove captured piece from destination (non-EP only)
+        if mv.kind != MoveKind::EnPassant {
+            if let Some(cap) = captured {
+                let bit_to = 1u64 << mv.to;
+                self.bb[cap.color as usize][cap.piece as usize] &= !bit_to;
+                self.occupied &= !bit_to;
+            }
+        }
+
         match mv.kind {
             MoveKind::Quiet | MoveKind::Capture => {
                 self.squares[mv.to as usize] = self.squares[mv.from as usize];
                 self.squares[mv.from as usize] = None;
                 self.hash ^= z.pieces[moving.color as usize][moving.piece as usize][mv.to as usize];
+                let bit_to = 1u64 << mv.to;
+                self.bb[moving.color as usize][moving.piece as usize] |= bit_to;
+                self.occupied |= bit_to;
             }
             MoveKind::DoublePush => {
                 self.squares[mv.to as usize] = self.squares[mv.from as usize];
                 self.squares[mv.from as usize] = None;
                 self.hash ^= z.pieces[moving.color as usize][moving.piece as usize][mv.to as usize];
+                let bit_to = 1u64 << mv.to;
+                self.bb[moving.color as usize][moving.piece as usize] |= bit_to;
+                self.occupied |= bit_to;
                 let ep_rank = if moving.color == WHITE { rank_of(mv.from) + 1 } else { rank_of(mv.from) - 1 };
                 self.en_passant = Some(sq(file_of(mv.from), ep_rank));
                 self.hash ^= z.ep[file_of(mv.from) as usize];
@@ -198,6 +230,9 @@ impl Board {
                 self.squares[mv.to as usize] = self.squares[mv.from as usize];
                 self.squares[mv.from as usize] = None;
                 self.hash ^= z.pieces[moving.color as usize][Piece::King as usize][mv.to as usize];
+                let bit_to = 1u64 << mv.to;
+                self.bb[moving.color as usize][Piece::King as usize] |= bit_to;
+                self.occupied |= bit_to;
                 let rook_from = mv.to + 1;
                 let rook_to   = mv.to - 1;
                 let rook = self.squares[rook_from as usize].unwrap();
@@ -205,11 +240,16 @@ impl Board {
                 self.squares[rook_to as usize]   = self.squares[rook_from as usize];
                 self.squares[rook_from as usize] = None;
                 self.hash ^= z.pieces[rook.color as usize][Piece::Rook as usize][rook_to as usize];
+                self.bb[moving.color as usize][Piece::Rook as usize] ^= (1u64 << rook_from) | (1u64 << rook_to);
+                self.occupied ^= (1u64 << rook_from) | (1u64 << rook_to);
             }
             MoveKind::QueensideCastle => {
                 self.squares[mv.to as usize] = self.squares[mv.from as usize];
                 self.squares[mv.from as usize] = None;
                 self.hash ^= z.pieces[moving.color as usize][Piece::King as usize][mv.to as usize];
+                let bit_to = 1u64 << mv.to;
+                self.bb[moving.color as usize][Piece::King as usize] |= bit_to;
+                self.occupied |= bit_to;
                 let rook_from = mv.to - 2;
                 let rook_to   = mv.to + 1;
                 let rook = self.squares[rook_from as usize].unwrap();
@@ -217,35 +257,54 @@ impl Board {
                 self.squares[rook_to as usize]   = self.squares[rook_from as usize];
                 self.squares[rook_from as usize] = None;
                 self.hash ^= z.pieces[rook.color as usize][Piece::Rook as usize][rook_to as usize];
+                self.bb[moving.color as usize][Piece::Rook as usize] ^= (1u64 << rook_from) | (1u64 << rook_to);
+                self.occupied ^= (1u64 << rook_from) | (1u64 << rook_to);
             }
             MoveKind::EnPassant => {
                 self.squares[mv.to as usize] = self.squares[mv.from as usize];
                 self.squares[mv.from as usize] = None;
                 self.hash ^= z.pieces[moving.color as usize][Piece::Pawn as usize][mv.to as usize];
+                let bit_to = 1u64 << mv.to;
+                self.bb[moving.color as usize][Piece::Pawn as usize] |= bit_to;
+                self.occupied |= bit_to;
                 let cap_sq = if moving.color == WHITE { old_ep.unwrap() - 8 } else { old_ep.unwrap() + 8 };
                 let cap = self.squares[cap_sq as usize].unwrap();
                 self.hash ^= z.pieces[cap.color as usize][Piece::Pawn as usize][cap_sq as usize];
                 self.squares[cap_sq as usize] = None;
+                self.bb[cap.color as usize][Piece::Pawn as usize] &= !(1u64 << cap_sq);
+                self.occupied &= !(1u64 << cap_sq);
             }
             MoveKind::PromoteKnight | MoveKind::PromoteCaptureKnight => {
                 self.squares[mv.to as usize] = Some(ColoredPiece::new(Piece::Knight, moving.color));
                 self.squares[mv.from as usize] = None;
                 self.hash ^= z.pieces[moving.color as usize][Piece::Knight as usize][mv.to as usize];
+                let bit_to = 1u64 << mv.to;
+                self.bb[moving.color as usize][Piece::Knight as usize] |= bit_to;
+                self.occupied |= bit_to;
             }
             MoveKind::PromoteBishop | MoveKind::PromoteCaptureBishop => {
                 self.squares[mv.to as usize] = Some(ColoredPiece::new(Piece::Bishop, moving.color));
                 self.squares[mv.from as usize] = None;
                 self.hash ^= z.pieces[moving.color as usize][Piece::Bishop as usize][mv.to as usize];
+                let bit_to = 1u64 << mv.to;
+                self.bb[moving.color as usize][Piece::Bishop as usize] |= bit_to;
+                self.occupied |= bit_to;
             }
             MoveKind::PromoteRook | MoveKind::PromoteCaptureRook => {
                 self.squares[mv.to as usize] = Some(ColoredPiece::new(Piece::Rook, moving.color));
                 self.squares[mv.from as usize] = None;
                 self.hash ^= z.pieces[moving.color as usize][Piece::Rook as usize][mv.to as usize];
+                let bit_to = 1u64 << mv.to;
+                self.bb[moving.color as usize][Piece::Rook as usize] |= bit_to;
+                self.occupied |= bit_to;
             }
             MoveKind::PromoteQueen | MoveKind::PromoteCaptureQueen => {
                 self.squares[mv.to as usize] = Some(ColoredPiece::new(Piece::Queen, moving.color));
                 self.squares[mv.from as usize] = None;
                 self.hash ^= z.pieces[moving.color as usize][Piece::Queen as usize][mv.to as usize];
+                let bit_to = 1u64 << mv.to;
+                self.bb[moving.color as usize][Piece::Queen as usize] |= bit_to;
+                self.occupied |= bit_to;
             }
         }
 
@@ -272,7 +331,7 @@ impl Board {
         }
 
         self.hash ^= z.castling[zobrist::castling_index(&self.castling)];
-        self.hash ^= z.side; // toggle side to move
+        self.hash ^= z.side;
 
         if self.side_to_move == BLACK { self.fullmove_number += 1; }
         self.side_to_move = !self.side_to_move;

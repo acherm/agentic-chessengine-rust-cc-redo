@@ -1,28 +1,43 @@
+use crate::attacks::{KNIGHT_ATTACKS, KING_ATTACKS, PAWN_ATTACKS, rook_attacks, bishop_attacks};
 use crate::board::{Board, file_of, rank_of, sq};
 use crate::types::*;
 
 pub fn generate_moves(board: &Board) -> Vec<Move> {
     let mut moves = Vec::with_capacity(64);
     let us = board.side_to_move;
+    let c = us as usize;
+    let occ = board.occupied;
+    let own = board.bb[c][0] | board.bb[c][1] | board.bb[c][2]
+            | board.bb[c][3] | board.bb[c][4] | board.bb[c][5];
+    let opp = occ & !own;
 
-    for from in 0..64u8 {
-        if let Some(cp) = board.piece_at(from) {
-            if cp.color != us {
-                continue;
-            }
-            match cp.piece {
-                Piece::Pawn => gen_pawn_moves(board, from, us, &mut moves),
-                Piece::Knight => gen_knight_moves(board, from, us, &mut moves),
-                Piece::Bishop => gen_sliding_moves(board, from, us, &BISHOP_DIRS, &mut moves),
-                Piece::Rook => gen_sliding_moves(board, from, us, &ROOK_DIRS, &mut moves),
-                Piece::Queen => {
-                    gen_sliding_moves(board, from, us, &BISHOP_DIRS, &mut moves);
-                    gen_sliding_moves(board, from, us, &ROOK_DIRS, &mut moves);
-                }
-                Piece::King => gen_king_moves(board, from, us, &mut moves),
-            }
-        }
+    let mut pawns = board.bb[c][Piece::Pawn as usize];
+    while pawns != 0 {
+        let from = pawns.trailing_zeros() as u8; pawns &= pawns - 1;
+        gen_pawn_moves(board, from, us, &mut moves);
     }
+    let mut knights = board.bb[c][Piece::Knight as usize];
+    while knights != 0 {
+        let from = knights.trailing_zeros() as u8; knights &= knights - 1;
+        push_targets(from, KNIGHT_ATTACKS[from as usize] & !own, opp, &mut moves);
+    }
+    let mut bishops = board.bb[c][Piece::Bishop as usize];
+    while bishops != 0 {
+        let from = bishops.trailing_zeros() as u8; bishops &= bishops - 1;
+        push_targets(from, bishop_attacks(from, occ) & !own, opp, &mut moves);
+    }
+    let mut rooks = board.bb[c][Piece::Rook as usize];
+    while rooks != 0 {
+        let from = rooks.trailing_zeros() as u8; rooks &= rooks - 1;
+        push_targets(from, rook_attacks(from, occ) & !own, opp, &mut moves);
+    }
+    let mut queens = board.bb[c][Piece::Queen as usize];
+    while queens != 0 {
+        let from = queens.trailing_zeros() as u8; queens &= queens - 1;
+        push_targets(from, (rook_attacks(from, occ) | bishop_attacks(from, occ)) & !own, opp, &mut moves);
+    }
+    let king_from = board.king_square(us);
+    gen_king_moves(board, king_from, us, &mut moves);
 
     // Filter out moves that leave our king in check
     moves.retain(|&mv| {
@@ -35,109 +50,26 @@ pub fn generate_moves(board: &Board) -> Vec<Move> {
 }
 
 pub fn is_attacked(board: &Board, sq_idx: Square, by: Color) -> bool {
-    // Pawn attacks
-    let rank = rank_of(sq_idx);
-    let file = file_of(sq_idx);
-    if by == WHITE {
-        // White pawns attack upward: check if there's a white pawn at (file±1, rank-1)
-        if rank > 0 {
-            if file > 0 {
-                let s = sq(file - 1, rank - 1);
-                if let Some(cp) = board.piece_at(s) {
-                    if cp.color == WHITE && cp.piece == Piece::Pawn {
-                        return true;
-                    }
-                }
-            }
-            if file < 7 {
-                let s = sq(file + 1, rank - 1);
-                if let Some(cp) = board.piece_at(s) {
-                    if cp.color == WHITE && cp.piece == Piece::Pawn {
-                        return true;
-                    }
-                }
-            }
-        }
-    } else {
-        // Black pawns attack downward
-        if rank < 7 {
-            if file > 0 {
-                let s = sq(file - 1, rank + 1);
-                if let Some(cp) = board.piece_at(s) {
-                    if cp.color == BLACK && cp.piece == Piece::Pawn {
-                        return true;
-                    }
-                }
-            }
-            if file < 7 {
-                let s = sq(file + 1, rank + 1);
-                if let Some(cp) = board.piece_at(s) {
-                    if cp.color == BLACK && cp.piece == Piece::Pawn {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
+    let by_idx = by as usize;
+    let occ = board.occupied;
 
-    // Knight attacks
-    for &(df, dr) in &KNIGHT_MOVES {
-        let nf = file as i8 + df;
-        let nr = rank as i8 + dr;
-        if nf >= 0 && nf < 8 && nr >= 0 && nr < 8 {
-            if let Some(cp) = board.piece_at(sq(nf as u8, nr as u8)) {
-                if cp.color == by && cp.piece == Piece::Knight {
-                    return true;
-                }
-            }
-        }
+    // Pawn attacks: sq_idx is attacked by pawns of color `by` iff any such pawn
+    // sits on a square that attacks sq_idx, which equals PAWN_ATTACKS[!by][sq_idx].
+    if board.bb[by_idx][Piece::Pawn as usize] & PAWN_ATTACKS[(!by) as usize][sq_idx as usize] != 0 {
+        return true;
     }
-
-    // Bishop/Queen diagonal attacks
-    for &(df, dr) in &BISHOP_DIRS {
-        let mut f = file as i8 + df;
-        let mut r = rank as i8 + dr;
-        while f >= 0 && f < 8 && r >= 0 && r < 8 {
-            if let Some(cp) = board.piece_at(sq(f as u8, r as u8)) {
-                if cp.color == by && (cp.piece == Piece::Bishop || cp.piece == Piece::Queen) {
-                    return true;
-                }
-                break;
-            }
-            f += df;
-            r += dr;
-        }
+    if board.bb[by_idx][Piece::Knight as usize] & KNIGHT_ATTACKS[sq_idx as usize] != 0 {
+        return true;
     }
-
-    // Rook/Queen straight attacks
-    for &(df, dr) in &ROOK_DIRS {
-        let mut f = file as i8 + df;
-        let mut r = rank as i8 + dr;
-        while f >= 0 && f < 8 && r >= 0 && r < 8 {
-            if let Some(cp) = board.piece_at(sq(f as u8, r as u8)) {
-                if cp.color == by && (cp.piece == Piece::Rook || cp.piece == Piece::Queen) {
-                    return true;
-                }
-                break;
-            }
-            f += df;
-            r += dr;
-        }
+    let diag = bishop_attacks(sq_idx, occ);
+    if board.bb[by_idx][Piece::Bishop as usize] & diag != 0 { return true; }
+    if board.bb[by_idx][Piece::Queen  as usize] & diag != 0 { return true; }
+    let orth = rook_attacks(sq_idx, occ);
+    if board.bb[by_idx][Piece::Rook  as usize] & orth != 0 { return true; }
+    if board.bb[by_idx][Piece::Queen as usize] & orth != 0 { return true; }
+    if board.bb[by_idx][Piece::King  as usize] & KING_ATTACKS[sq_idx as usize] != 0 {
+        return true;
     }
-
-    // King attacks
-    for &(df, dr) in &KING_DIRS {
-        let nf = file as i8 + df;
-        let nr = rank as i8 + dr;
-        if nf >= 0 && nf < 8 && nr >= 0 && nr < 8 {
-            if let Some(cp) = board.piece_at(sq(nf as u8, nr as u8)) {
-                if cp.color == by && cp.piece == Piece::King {
-                    return true;
-                }
-            }
-        }
-    }
-
     false
 }
 
@@ -207,54 +139,13 @@ fn gen_pawn_moves(board: &Board, from: Square, color: Color, moves: &mut Vec<Mov
     }
 }
 
-fn gen_knight_moves(board: &Board, from: Square, color: Color, moves: &mut Vec<Move>) {
-    let file = file_of(from) as i8;
-    let rank = rank_of(from) as i8;
-
-    for &(df, dr) in &KNIGHT_MOVES {
-        let nf = file + df;
-        let nr = rank + dr;
-        if nf < 0 || nf > 7 || nr < 0 || nr > 7 {
-            continue;
-        }
-        let to = sq(nf as u8, nr as u8);
-        match board.piece_at(to) {
-            None => moves.push(Move::new(from, to, MoveKind::Quiet)),
-            Some(cp) if cp.color != color => moves.push(Move::new(from, to, MoveKind::Capture)),
-            _ => {}
-        }
-    }
-}
-
-fn gen_sliding_moves(
-    board: &Board,
-    from: Square,
-    color: Color,
-    dirs: &[(i8, i8)],
-    moves: &mut Vec<Move>,
-) {
-    let file = file_of(from) as i8;
-    let rank = rank_of(from) as i8;
-
-    for &(df, dr) in dirs {
-        let mut f = file + df;
-        let mut r = rank + dr;
-        while f >= 0 && f < 8 && r >= 0 && r < 8 {
-            let to = sq(f as u8, r as u8);
-            match board.piece_at(to) {
-                None => {
-                    moves.push(Move::new(from, to, MoveKind::Quiet));
-                }
-                Some(cp) => {
-                    if cp.color != color {
-                        moves.push(Move::new(from, to, MoveKind::Capture));
-                    }
-                    break;
-                }
-            }
-            f += df;
-            r += dr;
-        }
+#[inline]
+fn push_targets(from: Square, mut targets: u64, opp: u64, moves: &mut Vec<Move>) {
+    while targets != 0 {
+        let to = targets.trailing_zeros() as u8;
+        targets &= targets - 1;
+        let kind = if (1u64 << to) & opp != 0 { MoveKind::Capture } else { MoveKind::Quiet };
+        moves.push(Move::new(from, to, kind));
     }
 }
 
@@ -369,13 +260,7 @@ pub fn parse_uci_move(board: &Board, s: &str) -> Option<Move> {
     None
 }
 
-const BISHOP_DIRS: [(i8, i8); 4] = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
-const ROOK_DIRS: [(i8, i8); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 const KING_DIRS: [(i8, i8); 8] = [
     (1, 0), (-1, 0), (0, 1), (0, -1),
     (1, 1), (1, -1), (-1, 1), (-1, -1),
-];
-const KNIGHT_MOVES: [(i8, i8); 8] = [
-    (1, 2), (2, 1), (2, -1), (1, -2),
-    (-1, -2), (-2, -1), (-2, 1), (-1, 2),
 ];
