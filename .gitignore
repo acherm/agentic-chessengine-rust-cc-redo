@@ -1,1 +1,6 @@
 /target
+
+# --- agentic-chessengine ignore (auto-added) ---
+target/
+Cargo.lock
+*.rlib
